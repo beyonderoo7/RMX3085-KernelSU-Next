@@ -1,0 +1,501 @@
+name: Build KernelSU-Next boot.img (RMX3085 F.10)
+
+# What this does: rebuilds the kernel of YOUR ROM (same source, same extracted stock config,
+# same "4.19.191+" release string so the stock vendor modules still load) with KernelSU-Next added,
+# then swaps ONLY the kernel inside your stock boot.img. Ramdisk, DTB, header and size stay stock.
+# Setup: put boot.img.gz (your stock boot.img, gzipped) in the root of this repo, then
+# Actions > "Build KernelSU-Next boot.img" > Run workflow. Result: artifact "rmx3085-ksunext-boot".
+
+on:
+  workflow_dispatch:
+    inputs:
+      ksu_ref:
+        description: "KernelSU-Next branch or tag (legacy = non-GKI kernels)"
+        required: true
+        default: "legacy"
+      hook_mode:
+        description: "kprobe = try this first. manual = patch the syscall hooks into the source (use if kprobe bootloops)"
+        required: true
+        type: choice
+        options:
+          - kprobe
+          - manual
+        default: kprobe
+      kernel_repo:
+        description: "Kernel source git URL"
+        required: true
+        default: "https://github.com/realme-kernel-opensource/realme_8-4G-AndroidT-kernel-source"
+      vendor_repo:
+        description: "Vendor source git URL"
+        required: true
+        default: "https://github.com/realme-kernel-opensource/realme_8-4G-AndroidT-vendor-source"
+      llvm_version:
+        description: "Ubuntu clang/lld version (your stock kernel was built with clang 11)"
+        required: true
+        default: "11"
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 240
+    env:
+      KSU_REF: ${{ inputs.ksu_ref }}
+      HOOK_MODE: ${{ inputs.hook_mode }}
+      KERNEL_REPO: ${{ inputs.kernel_repo }}
+      VENDOR_REPO: ${{ inputs.vendor_repo }}
+      LLVM_V: ${{ inputs.llvm_version }}
+    steps:
+      - name: Checkout (brings in your stock boot image)
+        uses: actions/checkout@v4
+
+      - name: Write helper scripts
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/tools"
+          cat > "$RUNNER_TEMP/tools/bootimg_tool.py" <<'PYEOF'
+          #!/usr/bin/env python3
+          """bootimg_tool.py - tiny Android boot image helper (header v0-v2, e.g. MediaTek RMX3085).
+
+            info           <boot.img>
+            release        <boot.img>                      kernel release (what `uname -r` prints) of the kernel inside
+            extract-config <boot.img> <out>                write the .config embedded in the kernel (IKCONFIG)
+            repack         <stock.img> <kernel> <out.img>  replace ONLY the kernel; header/ramdisk/dtb/size stay as stock
+            verify         <stock.img> <new.img> [--no-ksu]  sanity-check a repacked image against the stock one
+          """
+          import hashlib, re, struct, sys, zlib
+
+
+          def al(n, page):
+              return (n + page - 1) // page * page
+
+
+          class Boot:
+              def __init__(self, data):
+                  if data[:8] != b'ANDROID!':
+                      sys.exit('error: not an Android boot image')
+                  self.hv = struct.unpack_from('<I', data, 40)[0]
+                  if self.hv > 2:
+                      sys.exit('error: boot header v%d is not supported (v0-v2 only)' % self.hv)
+                  (self.ksz, self.kaddr, self.rsz, self.raddr, self.ssz, self.saddr,
+                   self.taddr, self.page, _, self.osv) = struct.unpack_from('<10I', data, 8)
+                  self.first_page = bytes(data[:self.page])
+                  self.total = len(data)
+                  off = self.page
+                  self.kernel = bytes(data[off:off + self.ksz]); off += al(self.ksz, self.page)
+                  self.ramdisk = bytes(data[off:off + self.rsz]); off += al(self.rsz, self.page)
+                  self.second = bytes(data[off:off + self.ssz]); off += al(self.ssz, self.page)
+                  self.dtbo = b''
+                  self.dtb = b''
+                  if self.hv >= 1:
+                      n = struct.unpack_from('<I', data, 1632)[0]
+                      self.dtbo = bytes(data[off:off + n]); off += al(n, self.page)
+                  if self.hv >= 2:
+                      n = struct.unpack_from('<I', data, 1648)[0]
+                      self.dtb = bytes(data[off:off + n]); off += al(n, self.page)
+                  self.end = off
+
+              def blobs(self, kernel=None):
+                  out = [self.kernel if kernel is None else kernel, self.ramdisk, self.second]
+                  if self.hv >= 1:
+                      out.append(self.dtbo)
+                  if self.hv >= 2:
+                      out.append(self.dtb)
+                  return out
+
+              def calc_id(self, kernel=None):
+                  sha = hashlib.sha1()
+                  for b in self.blobs(kernel):
+                      sha.update(b)
+                      sha.update(struct.pack('<I', len(b)))
+                  return sha.digest().ljust(32, b'\0')
+
+              def build(self, kernel):
+                  hdr = bytearray(self.first_page)
+                  struct.pack_into('<I', hdr, 8, len(kernel))
+                  hdr[576:608] = self.calc_id(kernel)
+                  out = bytearray(hdr)
+                  for b in self.blobs(kernel):
+                      out += b + b'\0' * (al(len(b), self.page) - len(b))
+                  if len(out) > self.total:
+                      sys.exit('error: new image (%d bytes) does not fit the stock image size (%d bytes)'
+                               % (len(out), self.total))
+                  out += b'\0' * (self.total - len(out))
+                  return bytes(out)
+
+
+          def read(path):
+              with open(path, 'rb') as f:
+                  return f.read()
+
+
+          def kernel_image(k):
+              if k[:2] == b'\x1f\x8b':
+                  return zlib.decompressobj(31).decompress(k)
+              if k[56:60] == b'ARM\x64':
+                  return k
+              sys.exit('error: unsupported kernel format (first bytes %s); expected gzip or raw arm64 Image' % k[:8].hex())
+
+
+          def release_of(img):
+              m = re.search(rb'Linux version (\S+)', img)
+              return m.group(1).decode() if m else None
+
+
+          def config_of(img):
+              i = img.find(b'IKCFG_ST')
+              j = img.find(b'IKCFG_ED', i + 1)
+              if i < 0 or j < 0:
+                  return None
+              return zlib.decompress(img[i + 8:j], 31).decode()
+
+
+          def cmd_info(path):
+              b = Boot(read(path))
+              img = kernel_image(b.kernel)
+              print('header v%d, page %d, size %d' % (b.hv, b.page, b.total))
+              print('kernel %d (loads at %#x), ramdisk %d, second %d, dtbo %d, dtb %d' %
+                    (len(b.kernel), b.kaddr, len(b.ramdisk), len(b.second), len(b.dtbo), len(b.dtb)))
+              print('cmdline:', b.first_page[64:576].split(b'\0')[0].decode(errors='replace'))
+              print('stored id matches recomputed id:', b.first_page[576:608] == b.calc_id())
+              print('kernel release:', release_of(img))
+              m = re.search(rb'Linux version [^\n\x00]+', img)
+              print(m.group(0).decode(errors='replace') if m else '(no version string)')
+              print('embedded config:', 'yes' if config_of(img) else 'no')
+
+
+          def cmd_repack(stock, kernel, out):
+              b = Boot(read(stock))
+              new = read(kernel)
+              kernel_image(new)  # format check
+              data = b.build(new)
+              with open(out, 'wb') as f:
+                  f.write(data)
+              print('wrote %s: kernel %d bytes, total %d bytes (stock total %d)' % (out, len(new), len(data), b.total))
+
+
+          def cmd_verify(stock, new, want_ksu=True):
+              a, b = Boot(read(stock)), Boot(read(new))
+              bad = []
+              ha, hb = bytearray(a.first_page), bytearray(b.first_page)
+              for h in (ha, hb):
+                  h[8:12] = b'\0' * 4
+                  h[576:608] = b'\0' * 32
+              if ha != hb:
+                  bad.append('header differs from stock (besides kernel size / id)')
+              for n in ('ramdisk', 'second', 'dtbo', 'dtb'):
+                  if getattr(a, n) != getattr(b, n):
+                      bad.append('%s differs from stock' % n)
+              if a.total != b.total:
+                  bad.append('image size differs from stock')
+              if b.first_page[576:608] != b.calc_id():
+                  bad.append('image id does not match contents')
+              ia, ib = kernel_image(a.kernel), kernel_image(b.kernel)
+              ra, rb = release_of(ia), release_of(ib)
+              print('kernel release: stock %s | new %s' % (ra, rb))
+              if ra != rb:
+                  bad.append('kernel release differs (vendor modules would refuse to load): %s vs %s' % (ra, rb))
+              cfg = config_of(ib)
+              if cfg is None:
+                  print('warning: no embedded config in the new kernel')
+              else:
+                  if 'CONFIG_MODULE_SIG_FORCE=y' in cfg:
+                      bad.append('CONFIG_MODULE_SIG_FORCE=y: stock vendor modules signed with another key would be rejected')
+                  if want_ksu and 'CONFIG_KSU=y' not in cfg:
+                      bad.append('CONFIG_KSU=y missing from the built kernel config')
+                  for k in ('CONFIG_KSU', 'CONFIG_KPROBES', 'CONFIG_KPROBE_EVENTS', 'CONFIG_KSU_KPROBE_HOOKS', 'CONFIG_MODULE_SIG_FORCE'):
+                      m = re.search(r'^(# )?%s[ =].*$' % k, cfg, re.M)
+                      print('  ' + (m.group(0) if m else '(absent) ' + k))
+              if want_ksu and b'KernelSU' not in ib:
+                  print('warning: no "KernelSU" string found in the kernel image')
+              if bad:
+                  print('VERIFY FAILED:')
+                  for x in bad:
+                      print(' -', x)
+                  sys.exit(1)
+              print('verify OK: only the kernel differs from the stock image')
+
+
+          def main(argv):
+              if len(argv) < 3:
+                  print(__doc__)
+                  return 2
+              cmd, a = argv[1], argv[2:]
+              if cmd == 'info':
+                  cmd_info(a[0])
+              elif cmd == 'release':
+                  print(release_of(kernel_image(Boot(read(a[0])).kernel)))
+              elif cmd == 'extract-config':
+                  cfg = config_of(kernel_image(Boot(read(a[0])).kernel))
+                  if cfg is None:
+                      sys.exit('error: kernel has no embedded config')
+                  with open(a[1], 'w') as f:
+                      f.write(cfg)
+                  print('wrote %s (%d lines)' % (a[1], len(cfg.splitlines())))
+              elif cmd == 'repack':
+                  cmd_repack(a[0], a[1], a[2])
+              elif cmd == 'verify':
+                  cmd_verify(a[0], a[1], '--no-ksu' not in a)
+              else:
+                  print(__doc__)
+                  return 2
+              return 0
+
+
+          if __name__ == '__main__':
+              sys.exit(main(sys.argv))
+          PYEOF
+          cat > "$RUNNER_TEMP/tools/ksu_manual_hooks.py" <<'PYEOF'
+          #!/usr/bin/env python3
+          """ksu_manual_hooks.py <kernel-root> - add the KernelSU-Next 'legacy' manual hooks to a 4.19 kernel tree.
+
+          Same five places as the KernelSU-Next non-GKI guide, adapted to 4.19.191 where faccessat/read
+          live in do_faccessat()/ksys_read():
+            fs/exec.c        do_execve(), compat_do_execve()
+            fs/open.c        do_faccessat()
+            fs/read_write.c  ksys_read()
+            fs/stat.c        newfstatat()
+            kernel/reboot.c  reboot()
+          Only for hook_mode=manual (the kprobe hook option must be off then).
+          """
+          import os
+          import re
+          import sys
+
+          EXEC_RET = '\treturn do_execveat_common(AT_FDCWD, filename, argv, envp, 0);'
+          EXEC_HOOK = '\tksu_handle_execveat((int *)AT_FDCWD, &filename, &argv, &envp, 0);\n'
+
+          # file -> (list of (function regex, anchor line to insert before, hook text), (function regex for the extern decl, decl text))
+          PLAN = {
+              'fs/exec.c': (
+                  [(r'^int do_execve\(struct filename \*filename,', EXEC_RET, EXEC_HOOK),
+                   (r'^static int compat_do_execve\(struct filename \*filename,', EXEC_RET, EXEC_HOOK)],
+                  (r'^int do_execve\(struct filename \*filename,',
+                   'extern int ksu_handle_execveat(int *fd, struct filename **filename_ptr, void *argv,\n'
+                   '\t\t\t\tvoid *envp, int *flags);\n')),
+              'fs/open.c': (
+                  [(r'^long do_faccessat\(int dfd, const char __user \*filename, int mode\)',
+                    '\tif (mode & ~S_IRWXO)',
+                    '\tksu_handle_faccessat(&dfd, &filename, &mode, NULL);\n')],
+                  (r'^long do_faccessat\(int dfd, const char __user \*filename, int mode\)',
+                   'extern int ksu_handle_faccessat(int *dfd, const char __user **filename_user,\n'
+                   '\t\t\t\tint *mode, int *flags);\n')),
+              'fs/read_write.c': (
+                  [(r'^ssize_t ksys_read\(unsigned int fd, char __user \*buf, size_t count\)',
+                    '\tif (f.file) {',
+                    '\tif (unlikely(ksu_vfs_read_hook))\n\t\tksu_handle_sys_read(fd, &buf, &count);\n')],
+                  (r'^ssize_t ksys_read\(unsigned int fd, char __user \*buf, size_t count\)',
+                   'extern bool ksu_vfs_read_hook __read_mostly;\n'
+                   'extern int ksu_handle_sys_read(unsigned int fd, char __user **buf_ptr, size_t *count_ptr);\n')),
+              'fs/stat.c': (
+                  [(r'^SYSCALL_DEFINE4\(newfstatat, int, dfd, const char __user \*, filename,',
+                    '\terror = vfs_fstatat(dfd, filename, &stat, flag);',
+                    '\tksu_handle_stat(&dfd, &filename, &flag);\n')],
+                  (r'^SYSCALL_DEFINE4\(newfstatat, int, dfd, const char __user \*, filename,',
+                   'extern int ksu_handle_stat(int *dfd, const char __user **filename_user, int *flags);\n')),
+              'kernel/reboot.c': (
+                  [(r'^SYSCALL_DEFINE4\(reboot, int, magic1, int, magic2, unsigned int, cmd,',
+                    '\t/* We only trust the superuser with rebooting the system. */',
+                    '\tksu_handle_sys_reboot(magic1, magic2, cmd, &arg);\n')],
+                  (r'^SYSCALL_DEFINE4\(reboot, int, magic1, int, magic2, unsigned int, cmd,',
+                   'extern int ksu_handle_sys_reboot(int magic1, int magic2, unsigned int cmd, void __user **arg);\n')),
+          }
+
+
+          def guarded(text):
+              return '#ifdef CONFIG_KSU\n' + text + '#endif\n'
+
+
+          def main(root):
+              for rel, (hooks, (decl_sig, decl)) in PLAN.items():
+                  path = os.path.join(root, rel)
+                  with open(path, encoding='utf-8', errors='surrogateescape') as f:
+                      src = f.read()
+                  if 'ksu_handle_' in src:
+                      print('%s: already patched, skipping' % rel)
+                      continue
+                  for sig, anchor, text in hooks:
+                      m = re.search(sig, src, re.M)
+                      if not m:
+                          sys.exit('error: %s: function not found: %s' % (rel, sig))
+                      i = src.find(anchor, m.end())
+                      if i < 0:
+                          sys.exit('error: %s: anchor not found after %s' % (rel, sig))
+                      line_start = src.rfind('\n', 0, i) + 1
+                      src = src[:line_start] + guarded(text) + src[line_start:]
+                  m = re.search(decl_sig, src, re.M)
+                  src = src[:m.start()] + guarded(decl) + '\n' + src[m.start():]
+                  with open(path, 'w', encoding='utf-8', errors='surrogateescape') as f:
+                      f.write(src)
+                  print('%s: patched (%d hook%s)' % (rel, len(hooks), '' if len(hooks) == 1 else 's'))
+
+
+          if __name__ == '__main__':
+              if len(sys.argv) != 2:
+                  sys.exit(__doc__)
+              main(sys.argv[1])
+          PYEOF
+
+      - name: Prepare stock boot image
+        run: |
+          set -euo pipefail
+          for f in boot.img.gz boot.img stock/boot.img.gz stock/boot.img; do
+            if [ -f "$f" ]; then SRC="$f"; break; fi
+          done
+          if [ -z "${SRC:-}" ]; then
+            echo "::error::Stock boot image not found. Add boot.img.gz to the root of this repo."; exit 1
+          fi
+          case "$SRC" in
+            *.gz) gunzip -c "$SRC" > "$RUNNER_TEMP/stock_boot.img" ;;
+            *)    cp "$SRC" "$RUNNER_TEMP/stock_boot.img" ;;
+          esac
+          python3 "$RUNNER_TEMP/tools/bootimg_tool.py" info "$RUNNER_TEMP/stock_boot.img"
+
+      - name: Install build dependencies
+        run: |
+          set -euo pipefail
+          export DEBIAN_FRONTEND=noninteractive
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends \
+            bc bison flex libssl-dev libelf-dev cpio lz4 xz-utils python3 git curl \
+            build-essential gcc-aarch64-linux-gnu binutils-aarch64-linux-gnu device-tree-compiler \
+            "clang-$LLVM_V" "lld-$LLVM_V" "llvm-$LLVM_V"
+          "/usr/lib/llvm-$LLVM_V/bin/clang" --version | head -1
+          "/usr/lib/llvm-$LLVM_V/bin/ld.lld" --version | head -1
+
+      - name: Fetch kernel and vendor sources
+        run: |
+          set -euo pipefail
+          W="$GITHUB_WORKSPACE/work"
+          mkdir -p "$W"
+          git clone --depth=1 "$KERNEL_REPO" "$W/kernel" || { echo "::error::cannot clone kernel repo $KERNEL_REPO"; exit 1; }
+          git clone --depth=1 "$VENDOR_REPO" "$W/vendor-repo" || { echo "::error::cannot clone vendor repo $VENDOR_REPO"; exit 1; }
+          # The kernel tree links into ../vendor/oplus/... so the vendor tree must sit next to it.
+          ln -sfn vendor-repo/vendor "$W/vendor"
+          # Realme ships one link (drivers/base/kernelFwUpdate) pointing one directory too high; repoint it.
+          ln -sfn ../../../vendor/oplus/kernel/touchpanel/kernelFwUpdate "$W/kernel/drivers/base/kernelFwUpdate"
+          cd "$W/kernel"
+          bad=0
+          while IFS= read -r l; do
+            if [ ! -e "$l" ]; then echo "dangling link: $l -> $(readlink "$l")"; bad=1; fi
+          done < <(find . -type l ! -path './Documentation/*' ! -path './scripts/dtc/include-prefixes/*' ! -path './arch/*/boot/dts/*')
+          if [ "$bad" != 0 ]; then echo "::error::some kernel-tree links do not resolve: the vendor repo layout differs from what the kernel expects"; exit 1; fi
+          echo "W=$W" >> "$GITHUB_ENV"
+
+      - name: Work out the kernel release to match
+        run: |
+          set -euo pipefail
+          STOCK_REL=$(python3 "$RUNNER_TEMP/tools/bootimg_tool.py" release "$RUNNER_TEMP/stock_boot.img")
+          KVER=$(make -s -C "$W/kernel" kernelversion 2>/dev/null)
+          case "$STOCK_REL" in
+            "$KVER"*) ;;
+            *) echo "::error::source is $KVER but your stock kernel is $STOCK_REL, so this source does not match your ROM"; exit 1 ;;
+          esac
+          LOCALVER="${STOCK_REL#"$KVER"}"
+          echo "stock release: $STOCK_REL | source version: $KVER | LOCALVERSION: '$LOCALVER'"
+          echo "STOCK_REL=$STOCK_REL" >> "$GITHUB_ENV"
+          echo "LOCALVER=$LOCALVER" >> "$GITHUB_ENV"
+
+      - name: Add KernelSU-Next to the kernel tree
+        run: |
+          set -euo pipefail
+          cd "$W/kernel"
+          KSU_URL=https://github.com/KernelSU-Next/KernelSU-Next.git
+          if ! git ls-remote --exit-code "$KSU_URL" "refs/heads/$KSU_REF" "refs/tags/$KSU_REF" > /dev/null; then
+            echo "::error::KernelSU-Next has no branch or tag called '$KSU_REF'. Branches that exist:"
+            git ls-remote --heads "$KSU_URL" | sed 's#.*refs/heads/##'
+            exit 1
+          fi
+          # Full history on purpose: the version number KernelSU reports comes from the commit count.
+          git clone -b "$KSU_REF" "$KSU_URL" KernelSU-Next
+          ln -sfn ../KernelSU-Next/kernel drivers/kernelsu
+          if ! grep -q 'kernelsu' drivers/Makefile; then printf '\nobj-$(CONFIG_KSU) += kernelsu/\n' >> drivers/Makefile; fi
+          if ! grep -q 'drivers/kernelsu/Kconfig' drivers/Kconfig; then sed -i '/^endmenu/i\source "drivers/kernelsu/Kconfig"' drivers/Kconfig; fi
+          git -C KernelSU-Next log -1 --format='KernelSU-Next %h %cs %s'
+          echo "---- config symbols KernelSU-Next defines ----"
+          grep -E '^[[:space:]]*config[[:space:]]+KSU' KernelSU-Next/kernel/Kconfig || true
+
+      - name: Configure (your stock config + KernelSU-Next)
+        run: |
+          set -euo pipefail
+          cd "$W/kernel"
+          export PATH="/usr/lib/llvm-$LLVM_V/bin:$PATH"
+          mkdir -p out
+          python3 "$RUNNER_TEMP/tools/bootimg_tool.py" extract-config "$RUNNER_TEMP/stock_boot.img" out/.config
+          MK=(make O=out ARCH=arm64 LLVM=1 LLVM_IAS=1 CROSS_COMPILE=aarch64-linux-gnu- "LOCALVERSION=$LOCALVER")
+          "${MK[@]}" olddefconfig
+          cfg() { scripts/config --file out/.config "$@"; }
+          has() { grep -qE "^[[:space:]]*config[[:space:]]+$1[[:space:]]*\$" KernelSU-Next/kernel/Kconfig; }
+          # Stock enforces module signatures with a key we do not have; without this every vendor module is rejected.
+          cfg --disable MODULE_SIG_FORCE
+          # Debug info does not change the ABI; dropping it keeps the build small and fast.
+          cfg --disable DEBUG_INFO
+          cfg --enable KSU
+          if [ "$HOOK_MODE" = kprobe ]; then
+            cfg --enable KPROBES --enable KPROBE_EVENTS
+            for s in KSU_KPROBE_HOOKS KSU_KPROBES_HOOK; do if has "$s"; then cfg --enable "$s"; fi; done
+            if has KSU_MANUAL_HOOK; then cfg --disable KSU_MANUAL_HOOK; fi
+          else
+            for s in KSU_KPROBE_HOOKS KSU_KPROBES_HOOK; do if has "$s"; then cfg --disable "$s"; fi; done
+            if has KSU_MANUAL_HOOK; then cfg --enable KSU_MANUAL_HOOK; fi
+            python3 "$RUNNER_TEMP/tools/ksu_manual_hooks.py" .
+          fi
+          "${MK[@]}" olddefconfig
+          echo "---- final KernelSU / signing / kprobe settings ----"
+          grep -E '^(# )?CONFIG_(KSU[A-Z_]*|KPROBES|KPROBE_EVENTS|OVERLAY_FS|MODULE_SIG_FORCE|DEBUG_INFO)[ =]' out/.config || true
+          if ! grep -q '^CONFIG_KSU=y' out/.config; then
+            echo "::error::CONFIG_KSU is not enabled after olddefconfig: KernelSU-Next's Kconfig was not picked up or a dependency is off"; exit 1
+          fi
+          if grep -q '^CONFIG_MODULE_SIG_FORCE=y' out/.config; then echo "::error::MODULE_SIG_FORCE is still on"; exit 1; fi
+
+      - name: Build kernel
+        run: |
+          set -euo pipefail
+          cd "$W/kernel"
+          export PATH="/usr/lib/llvm-$LLVM_V/bin:$PATH"
+          make O=out ARCH=arm64 LLVM=1 LLVM_IAS=1 CROSS_COMPILE=aarch64-linux-gnu- "LOCALVERSION=$LOCALVER" \
+            -j"$(nproc)" Image.gz 2>&1 | tee "$W/build.log"
+          test -s out/arch/arm64/boot/Image.gz
+          REL=$(cat out/include/config/kernel.release)
+          echo "built kernel release: $REL | stock: $STOCK_REL"
+          if [ "$REL" != "$STOCK_REL" ]; then
+            echo "::error::built release '$REL' differs from stock '$STOCK_REL'; stock vendor modules would not load"; exit 1
+          fi
+
+      - name: Pack boot.img and verify
+        run: |
+          set -euo pipefail
+          T="$RUNNER_TEMP/tools/bootimg_tool.py"
+          mkdir -p dist
+          python3 "$T" repack "$RUNNER_TEMP/stock_boot.img" "$W/kernel/out/arch/arm64/boot/Image.gz" dist/boot-ksunext.img
+          python3 "$T" verify "$RUNNER_TEMP/stock_boot.img" dist/boot-ksunext.img
+          cp "$W/kernel/out/.config" dist/kernel.config
+          cp "$W/kernel/out/arch/arm64/boot/Image.gz" dist/Image.gz
+          (cd dist && sha256sum boot-ksunext.img Image.gz kernel.config | tee SHA256SUMS)
+          {
+            echo "### boot-ksunext.img built"
+            echo "- kernel release: \`$STOCK_REL\` (identical to stock)"
+            echo "- KernelSU-Next: \`$KSU_REF\` @ \`$(git -C "$W/kernel/KernelSU-Next" rev-parse --short HEAD)\`, hook mode: \`$HOOK_MODE\`"
+            echo "- flash: \`fastboot flash boot boot-ksunext.img\` (to go back: flash your stock boot.img)"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload result
+        uses: actions/upload-artifact@v4
+        with:
+          name: rmx3085-ksunext-boot
+          path: dist/
+          if-no-files-found: error
+
+      - name: Upload build log (on failure)
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-log
+          path: work/build.log
+          if-no-files-found: ignore
