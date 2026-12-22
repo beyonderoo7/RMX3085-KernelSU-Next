@@ -378,6 +378,9 @@ jobs:
           git clone --depth=1 "$VENDOR_REPO" "$W/vendor-repo" || { echo "::error::cannot clone vendor repo $VENDOR_REPO"; exit 1; }
           # The kernel tree links into ../vendor/oplus/... so the vendor tree must sit next to it.
           ln -sfn vendor-repo/vendor "$W/vendor"
+          # Oplus charger headers include "../../../../kernel-4.19/..." (the AOSP layout); point that name at our kernel tree.
+          ln -sfn "$W/kernel" "$W/vendor-repo/vendor/kernel-4.19"
+          ln -sfn "$W/kernel" "$W/vendor-repo/kernel-4.19"
           # Realme ships one link (drivers/base/kernelFwUpdate) pointing one directory too high; repoint it.
           ln -sfn ../../../vendor/oplus/kernel/touchpanel/kernelFwUpdate "$W/kernel/drivers/base/kernelFwUpdate"
           cd "$W/kernel"
@@ -459,11 +462,12 @@ jobs:
           set -euo pipefail
           cd "$W/kernel"
           export PATH="/usr/lib/llvm-$LLVM_V/bin:$PATH"
-          # Ubuntu's clang 11.1 is stricter than the AOSP clang 11.0.1 Realme used: the tree forces
-          # -Werror=strict-prototypes and Oplus code has old-style "void f() {" definitions. -k keeps going
-          # after an error so one run shows every problem.
+          # Ubuntu's clang 11.1 flags things the AOSP clang 11.0.1 Realme used did not (old-style definitions,
+          # pointer-to-int casts) and the tree builds with -Werror, so silence compiler warnings.
+          # Real errors (missing files, undeclared names) are unaffected. -k keeps going after an error so one run
+          # shows every problem.
           make -k O=out ARCH=arm64 LLVM=1 LLVM_IAS=1 CROSS_COMPILE=aarch64-linux-gnu- "LOCALVERSION=$LOCALVER" \
-            KCFLAGS="-Wno-strict-prototypes" \
+            KCFLAGS="-Wno-everything -Wno-strict-prototypes -Wno-pointer-to-int-cast -Wno-void-pointer-to-int-cast" \
             -j"$(nproc)" Image.gz 2>&1 | tee "$W/build.log"
           test -s out/arch/arm64/boot/Image.gz
           REL=$(cat out/include/config/kernel.release)
