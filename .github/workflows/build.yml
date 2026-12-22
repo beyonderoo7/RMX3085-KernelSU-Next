@@ -459,7 +459,11 @@ jobs:
           set -euo pipefail
           cd "$W/kernel"
           export PATH="/usr/lib/llvm-$LLVM_V/bin:$PATH"
-          make O=out ARCH=arm64 LLVM=1 LLVM_IAS=1 CROSS_COMPILE=aarch64-linux-gnu- "LOCALVERSION=$LOCALVER" \
+          # Ubuntu's clang 11.1 is stricter than the AOSP clang 11.0.1 Realme used: the tree forces
+          # -Werror=strict-prototypes and Oplus code has old-style "void f() {" definitions. -k keeps going
+          # after an error so one run shows every problem.
+          make -k O=out ARCH=arm64 LLVM=1 LLVM_IAS=1 CROSS_COMPILE=aarch64-linux-gnu- "LOCALVERSION=$LOCALVER" \
+            KCFLAGS="-Wno-strict-prototypes" \
             -j"$(nproc)" Image.gz 2>&1 | tee "$W/build.log"
           test -s out/arch/arm64/boot/Image.gz
           REL=$(cat out/include/config/kernel.release)
