@@ -51,6 +51,7 @@ jobs:
       KERNEL_REPO: ${{ inputs.kernel_repo }}
       VENDOR_REPO: ${{ inputs.vendor_repo }}
       LLVM_V: ${{ inputs.llvm_version }}
+      KCF: "-Wno-everything -Wno-strict-prototypes -Wno-pointer-to-int-cast -Wno-void-pointer-to-int-cast"
     steps:
       - name: Checkout (brings in your stock boot image)
         uses: actions/checkout@v4
@@ -341,6 +342,59 @@ jobs:
                   sys.exit(__doc__)
               main(sys.argv[1])
           PYEOF
+          cat > "$RUNNER_TEMP/tools/ksu_prepatch.py" <<'PYEOF'
+          #!/usr/bin/env python3
+          """ksu_prepatch.py <kernel-root> - give struct seccomp the filter_count field KernelSU-Next needs, ABI-neutrally.
+
+          4.19 has no seccomp.filter_count. KernelSU-Next's Kbuild would add it AFTER 'filter', growing task_struct and
+          changing the module CRCs of every exported symbol that touches a task, so the stock vendor modules (Wi-Fi,
+          Bluetooth, GPS, GPU...) would refuse to load. Here the field goes into the existing 4-byte padding after
+          'mode' (same size, same offsets) and is hidden from genksyms (same CRCs). A compile-time check fails the
+          build if the layout ever changes. KernelSU-Next sees the field is present and leaves seccomp.h alone.
+          """
+          import os
+          import sys
+
+          OLD = """struct seccomp {
+          \tint mode;
+          \tstruct seccomp_filter *filter;
+          };
+          """
+
+          NEW = """struct seccomp {
+          \tint mode;
+          #ifndef __GENKSYMS__
+          \t/* KernelSU: sits in the padding after 'mode'; size, offsets and module CRCs stay stock */
+          \tatomic_t filter_count;
+          #endif
+          \tstruct seccomp_filter *filter;
+          };
+          #ifndef __GENKSYMS__
+          /* build fails here if the field ever changes the stock layout */
+          typedef char ksu_seccomp_layout_check[(sizeof(struct seccomp) == 2 * sizeof(void *)) ? 1 : -1];
+          #endif
+          """
+
+
+          def main(root):
+              path = os.path.join(root, 'include/linux/seccomp.h')
+              with open(path, encoding='utf-8') as f:
+                  src = f.read()
+              if 'filter_count' in src:
+                  print('seccomp.h: filter_count already present, nothing to do')
+                  return
+              if src.count(OLD) != 1:
+                  sys.exit('error: struct seccomp does not look like the stock 4.19 definition; refusing to guess')
+              with open(path, 'w', encoding='utf-8') as f:
+                  f.write(src.replace(OLD, NEW))
+              print('seccomp.h: added filter_count in the padding after mode (ABI-neutral)')
+
+
+          if __name__ == '__main__':
+              if len(sys.argv) != 2:
+                  sys.exit(__doc__)
+              main(sys.argv[1])
+          PYEOF
 
       - name: Prepare stock boot image
         run: |
@@ -421,6 +475,8 @@ jobs:
           if ! grep -q 'kernelsu' drivers/Makefile; then printf '\nobj-$(CONFIG_KSU) += kernelsu/\n' >> drivers/Makefile; fi
           if ! grep -q 'drivers/kernelsu/Kconfig' drivers/Kconfig; then sed -i '/^endmenu/i\source "drivers/kernelsu/Kconfig"' drivers/Kconfig; fi
           git -C KernelSU-Next log -1 --format='KernelSU-Next %h %cs %s'
+          echo "---- KernelSU-Next uapi/version (the manager must match) ----"
+          grep -rn 'KERNEL_SU_UAPI_VERSION' KernelSU-Next/kernel | head -3 || true
           echo "---- config symbols KernelSU-Next defines ----"
           grep -E '^[[:space:]]*config[[:space:]]+KSU' KernelSU-Next/kernel/Kconfig || true
 
@@ -457,6 +513,24 @@ jobs:
           fi
           if grep -q '^CONFIG_MODULE_SIG_FORCE=y' out/.config; then echo "::error::MODULE_SIG_FORCE is still on"; exit 1; fi
 
+      - name: Apply KernelSU-Next's own source patches up front
+        run: |
+          set -euo pipefail
+          cd "$W/kernel"
+          export PATH="/usr/lib/llvm-$LLVM_V/bin:$PATH"
+          # KernelSU-Next's Kbuild edits kernel sources (fs/namespace.c path_umount, SELinux helpers, struct seccomp)
+          # while make parses drivers/. In a parallel build that happens after fs/ and security/ were already
+          # compiled, which is what broke the link ("undefined symbol: path_umount"). So: (1) add the seccomp field
+          # in a layout- and CRC-neutral way first, then (2) let KernelSU's Kbuild run once before anything else.
+          python3 "$RUNNER_TEMP/tools/ksu_prepatch.py" .
+          make O=out ARCH=arm64 LLVM=1 LLVM_IAS=1 CROSS_COMPILE=aarch64-linux-gnu- "LOCALVERSION=$LOCALVER" \
+            KCFLAGS="$KCF" drivers/kernelsu/ 2>&1 | tee "$W/prepass.log"
+          if grep -q 'patching struct seccomp' "$W/prepass.log"; then
+            echo "::error::KernelSU-Next added its own seccomp field instead of using ours; that would break the stock vendor modules"; exit 1
+          fi
+          echo "---- kernel sources changed so far (besides the hooks) ----"
+          git status --short | grep -v '^??' || true
+
       - name: Build kernel
         run: |
           set -euo pipefail
@@ -467,7 +541,7 @@ jobs:
           # Real errors (missing files, undeclared names) are unaffected. -k keeps going after an error so one run
           # shows every problem.
           make -k O=out ARCH=arm64 LLVM=1 LLVM_IAS=1 CROSS_COMPILE=aarch64-linux-gnu- "LOCALVERSION=$LOCALVER" \
-            KCFLAGS="-Wno-everything -Wno-strict-prototypes -Wno-pointer-to-int-cast -Wno-void-pointer-to-int-cast" \
+            KCFLAGS="$KCF" \
             -j"$(nproc)" Image.gz 2>&1 | tee "$W/build.log"
           test -s out/arch/arm64/boot/Image.gz
           REL=$(cat out/include/config/kernel.release)
