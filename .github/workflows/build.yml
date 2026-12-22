@@ -523,10 +523,14 @@ jobs:
           # compiled, which is what broke the link ("undefined symbol: path_umount"). So: (1) add the seccomp field
           # in a layout- and CRC-neutral way first, then (2) let KernelSU's Kbuild run once before anything else.
           python3 "$RUNNER_TEMP/tools/ksu_prepatch.py" .
+                    # Ignore compile errors here: generated headers like security/selinux/flask.h do not exist yet.
           make O=out ARCH=arm64 LLVM=1 LLVM_IAS=1 CROSS_COMPILE=aarch64-linux-gnu- "LOCALVERSION=$LOCALVER" \
-            KCFLAGS="$KCF" drivers/kernelsu/ 2>&1 | tee "$W/prepass.log"
+            KCFLAGS="$KCF" drivers/kernelsu/ 2>&1 | tee "$W/prepass.log" || true
           if grep -q 'patching struct seccomp' "$W/prepass.log"; then
             echo "::error::KernelSU-Next added its own seccomp field instead of using ours; that would break the stock vendor modules"; exit 1
+          fi
+          if ! grep -q 'int path_umount(' fs/namespace.c; then
+            echo "::error::KernelSU-Next Kbuild did not patch path_umount into fs/namespace.c"; exit 1
           fi
           echo "---- kernel sources changed so far (besides the hooks) ----"
           git status --short | grep -v '^??' || true
