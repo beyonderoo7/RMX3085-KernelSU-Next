@@ -395,6 +395,81 @@ jobs:
                   sys.exit(__doc__)
               main(sys.argv[1])
           PYEOF
+          cat > "$RUNNER_TEMP/tools/ksu_selinux_fix.py" <<'PYEOF'
+          #!/usr/bin/env python3
+          """ksu_selinux_fix.py <kernel-root> - fix the SELinuxFS same-FD early-return in KernelSU-Next's
+          selinux_hide feature (kernel/feature/selinux_hide.c), after KernelSU-Next has been cloned in.
+
+          The bug: /sys/fs/selinux/context (and /sys/fs/selinux/access) use the kernel's generic
+          "simple transaction" protocol (fs/libfs.c): simple_transaction_get() lets exactly ONE write()
+          succeed per open fd - any write after that returns -EBUSY, whether or not the first write's
+          content was valid, because the page is claimed before the content is even checked.
+
+          ksu_sel_write()'s early return for a context string it wants to hide (containing "ksu",
+          "ksu_file", etc.) returns -EINVAL straight away WITHOUT calling simple_transaction_get(), so it
+          never claims that slot. A probe that writes a hidden string, then writes again on the SAME fd,
+          gets -EBUSY from a stock kernel every time but can get a second write to go through here -
+          a deterministic, version-independent signature that something is intercepting this file.
+
+          Fix: claim the slot with the real simple_transaction_get() before returning -EINVAL, exactly as
+          the stock write path would have. This is the same exported kernel function selinux_transaction_write()
+          itself calls, so the fd's one-write-per-open behavior, and a later read()'s empty response, match a
+          stock kernel exactly. Nothing about what gets hidden, or from whom, changes.
+          """
+          import os
+          import re
+          import sys
+
+          REL = 'KernelSU-Next/kernel/feature/selinux_hide.c'
+
+          OLD = """    if (ino == KSU_SEL_CONTEXT_INO) {
+                  if (ksu_should_hide_context(kbuf)) {
+                      pr_info_ratelimited("selinux_hide: blocked context: %.40s\\n", kbuf);
+                      return -EINVAL;
+                  }
+                  goto passthrough;
+              }
+          """
+
+          NEW = """    if (ino == KSU_SEL_CONTEXT_INO) {
+                  if (ksu_should_hide_context(kbuf)) {
+                      /* Claim the one-write-per-open transaction slot exactly as the real
+                       * selinux_transaction_write() -> simple_transaction_get() would, so a second
+                       * write on this fd gets -EBUSY like a stock kernel instead of leaking that
+                       * this write was intercepted (the SELinuxFS same-FD early-return signature). */
+                      char *ksu_tdata = simple_transaction_get(file, ubuf, size);
+                      if (IS_ERR(ksu_tdata))
+                          return PTR_ERR(ksu_tdata);
+                      pr_info_ratelimited("selinux_hide: blocked context: %.40s\\n", kbuf);
+                      return -EINVAL;
+                  }
+                  goto passthrough;
+              }
+          """
+
+
+          def main(root):
+              path = os.path.join(root, REL)
+              if not os.path.isfile(path):
+                  sys.exit('error: %s not found; run this after KernelSU-Next has been added to the tree' % REL)
+              with open(path, encoding='utf-8') as f:
+                  src = f.read()
+              if 'SELinuxFS same-FD early-return' in src:
+                  print('%s: already patched, skipping' % REL)
+                  return
+              if src.count(OLD) != 1:
+                  sys.exit('error: %s: expected block not found (KernelSU-Next may have changed this file); '
+                            'refusing to guess' % REL)
+              with open(path, 'w', encoding='utf-8') as f:
+                  f.write(src.replace(OLD, NEW))
+              print('%s: patched (context-hide path now claims the transaction slot before rejecting)' % REL)
+
+
+          if __name__ == '__main__':
+              if len(sys.argv) != 2:
+                  sys.exit(__doc__)
+              main(sys.argv[1])
+          PYEOF
 
       - name: Prepare stock boot image
         run: |
@@ -479,6 +554,21 @@ jobs:
           grep -rn 'KERNEL_SU_UAPI_VERSION' KernelSU-Next/kernel | head -3 || true
           echo "---- config symbols KernelSU-Next defines ----"
           grep -E '^[[:space:]]*config[[:space:]]+KSU' KernelSU-Next/kernel/Kconfig || true
+
+      - name: Fix SELinuxFS same-FD early-return in KernelSU-Next
+        run: |
+          set -euo pipefail
+          # /sys/fs/selinux/context and /sys/fs/selinux/access use the kernel's generic
+          # "simple transaction" protocol: exactly one write() succeeds per open fd, and any
+          # further write on that fd returns -EBUSY, whatever it contains, because the slot is
+          # claimed before the content is even checked (fs/libfs.c simple_transaction_get()).
+          # KernelSU-Next's hide hook returns -EINVAL for a context string it wants to hide
+          # WITHOUT claiming that slot, so a probe that writes a hidden string then writes
+          # again on the same fd can get a second write through where a stock kernel always
+          # answers -EBUSY - a deterministic sign that this file is intercepted. The fix claims
+          # the slot with the kernel's own simple_transaction_get() first, so the fd behaves
+          # exactly like a stock kernel either way; what gets hidden, and from whom, is unchanged.
+          python3 "$RUNNER_TEMP/tools/ksu_selinux_fix.py" "$W/kernel"
 
       - name: Configure (your stock config + KernelSU-Next)
         run: |
