@@ -113,4 +113,3 @@ No warranty is provided. Always maintain a working backup before flashing.
 <p align="center">
   <b>Made for Realme 8 (RMX3085) ❤️</b>
 </p>
--SPECIAL THANKS TO HOWWOF
